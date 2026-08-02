@@ -10,12 +10,9 @@
  * 接口：USART1
  * 引脚：PD5(TX)、PD6(RX)
  * 波特率：115200 bps（模组默认值），8N1，无流控
- * 通信方式：中断非阻塞式收发，基于环形缓冲区
- * 数据格式：NMEA-0183 协议
+ * 通信方式：RX 中断 → gps_line_buf 组帧，TX 未使用（无需向 GPS 发命令）
+ * 数据格式：NMEA-0183 协议，由 GNRMC/GNGGA 解析
  *===========================================================================*/
-
-#define GPS_RX_BUF_SIZE  256
-#define GPS_TX_BUF_SIZE  128
 
 /*=============================================================================
  * GPS 解析数据结构体
@@ -39,25 +36,8 @@ typedef struct {
  * 函数声明
  *===========================================================================*/
 void     GPS_Init(void);
-uint8_t  GPS_SendByte(uint8_t byte);
-uint8_t  GPS_SendData(const uint8_t *data, uint16_t len);
-uint8_t  GPS_SendString(const uint8_t *str);
-uint8_t  GPS_ReadByte(uint8_t *byte);
-uint16_t GPS_ReadData(uint8_t *buf, uint16_t len);
-uint16_t GPS_GetRxCount(void);
-void     GPS_ClearRx(void);
-uint8_t  GPS_IsTxBusy(void);
-
-void     GPS_ParseNMEA(void);                          // 解析 NMEA 数据（从接收缓冲区读取并解析）
-bool     GPS_GetLatestData(GPS_Data_TypeDef *data);    // 获取最新有效数据
-void     GPS_ClearData(void);                          // 清除缓冲数据
-
-/* 诊断接口 */
-bool     GPS_Diag_LineReady(void);
-uint16_t GPS_Diag_LineIdx(void);
-void     GPS_Diag_DumpRaw(uint8_t (*send)(const uint8_t *, uint16_t));
-uint16_t GPS_Diag_PeekLine(char *buf, uint16_t max_len);
-uint32_t GPS_Diag_IsrCount(void);
-uint32_t GPS_Diag_LineReadyCount(void);
+void     GPS_ParseNMEA(void);
+bool     GPS_GetLatestData(GPS_Data_TypeDef *data);
+void     GPS_ClearData(void);
 
 #endif /* __GPS_H */

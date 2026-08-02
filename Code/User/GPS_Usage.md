@@ -27,7 +27,7 @@ int main(void)
 
 ## 解析流程
 
-1. **中断接收**：`USART1_IRQHandler` 将每个字节存入环形缓冲区，同时检测帧头 `$` 和帧尾 `\n` 并填充行缓冲区 `gps_line_buf`，设置 `gps_line_ready = true`。  
+1. **中断接收**：`USART1_IRQHandler` 直接检测帧头 `$` 和帧尾 `\n`/`\r`，填充行缓冲区 `gps_line_buf`，设置 `gps_line_ready = true`。  
 2. **主循环解析**：`GPS_ParseNMEA()` 检查 `gps_line_ready`，若为 `true` 则复制行内容到临时缓冲区，依次尝试解析 GGA 和 RMC 语句。  
    - 若解析成功，更新全局缓冲器 `gps_data_buffer` 并置 `gps_data_valid = true`。  
    - 若解析失败，**保留上一次有效数据**（缓冲器不变）。  
@@ -56,9 +56,9 @@ else
 
 | 字段        | 类型     | 说明                                 |
 |-------------|----------|--------------------------------------|
-| `latitude`  | `double` | 纬度，度格式（如 29.345612）         |
+| `latitude`  | `int32_t` | 纬度 × 1e6（如 29.345612 → 29345612） |
 | `lat_dir`   | `char`   | 'N' 或 'S'                           |
-| `longitude` | `double` | 经度，度格式（如 104.712345）        |
+| `longitude` | `int32_t` | 经度 × 1e6（如 104.712345 → 104712345） |
 | `lon_dir`   | `char`   | 'E' 或 'W'                           |
 | `year`      | `uint16_t` | 年（如 2026）                       |
 | `month`     | `uint8_t`  | 月（1-12）                          |
@@ -76,8 +76,8 @@ else
 ## 潜在问题与注意事项
 
 ### 1. 行缓冲区大小限制
-- 行缓冲区 `gps_line_buf` 大小为 **512 字节**（`GPS_LINE_BUF_SIZE`）。  
-- 若 NMEA 语句长度超过 512 字节，会导致溢出并丢失该行数据。  
+- 行缓冲区 `gps_line_buf` 大小为 **128 字节**（`GPS_LINE_BUF_SIZE`）。  
+- 若 NMEA 语句长度超过 128 字节，会导致溢出并丢失该行数据。  
 - 如需支持更长语句，可增大 `GPS_LINE_BUF_SIZE`。
 
 ### 2. 帧间隔超时机制
@@ -107,10 +107,10 @@ else
 - 如需调试，可在 `GPS_ParseNMEA()` 中添加 `printf` 或通过 BLE 发送日志。
 
 ### 8. 内存占用
-- 环形缓冲区 `gps_rx_ring` 占用 512 字节，`gps_tx_ring` 占用 128 字节。  
-- 行缓冲区 `gps_line_buf` 占用 512 字节。  
-- 全局结构体 `gps_data_buffer` 占用约 40 字节。  
-- 总计约 1192 字节 RAM，在 CH32V00X 系列中可接受。
+- 当前实现未使用独立 GPS RX/TX 环形缓冲区，而是直接在 `USART1_IRQHandler` 中按 `$...\n` 组帧。  
+- 行缓冲区 `gps_line_buf` 占用 **128 字节**。  
+- 全局结构体 `gps_data_buffer` 占用约 24~32 字节。  
+- 模块 RAM 占用较低，适合 CH32V005F6P6 的 6KB RAM 约束。
 
 ## 示例：主循环中定期解析并发送数据
 
@@ -133,9 +133,9 @@ int main(void)
         {
             // 通过 BLE 发送数据
             char buf[128];
-            sprintf(buf, "GPS: %.6f%c, %.6f%c, %04d-%02d-%02d %02d:%02d:%02d\r\n",
-                    gps.latitude, gps.lat_dir,
-                    gps.longitude, gps.lon_dir,
+            sprintf(buf, "GPS: %ld.%06ld%c, %ld.%06ld%c, %04d-%02d-%02d %02d:%02d:%02d\r\n",
+                    gps.latitude / 1000000, labs(gps.latitude % 1000000), gps.lat_dir,
+                    gps.longitude / 1000000, labs(gps.longitude % 1000000), gps.lon_dir,
                     gps.year, gps.month, gps.day,
                     gps.hour, gps.minute, gps.second);
             BLE_SendString((uint8_t*)buf);

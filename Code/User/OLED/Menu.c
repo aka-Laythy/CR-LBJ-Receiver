@@ -6,7 +6,10 @@
 #include "SX1276/sx1276.h"
 #include "SPI_Flash/spi_flash.h"
 #include "LBJ/lbj.h"
+#include "LBJ_Log/lbj_log.h"
 #include "BLE.h"
+#include "bit_capture.h"
+#include "main.h"
 #include <string.h>
 #include "str_util.h"
 
@@ -64,6 +67,13 @@ static uint32_t k3_press_ms = 0;
 static uint8_t  k3_suppress_release = 0;
 static int8_t   content_row_start = 0;
 static uint32_t page_refresh_ms = 0;
+
+/* 数据记录浏览状态 (selection == 2) */
+#define REC_LIST_ROWS   3
+#define REC_DETAIL_ROWS 4
+static uint8_t  rec_show_detail;      /* 0=列表, 1=详情 */
+static int32_t  rec_sel_off;          /* 选中记录距最新记录的偏移(0=最新) */
+static int32_t  rec_top_off;          /* 视口顶部偏移 */
 
 typedef enum { MENU_SPLASH, MENU_LIST, MENU_PAGE } MenuState_t;
 static MenuState_t menu_state = MENU_SPLASH;
@@ -275,19 +285,22 @@ static uint8_t flash_cap_mb(uint8_t cap)
  *    20    500.0    0x01    16    1   (AFCBW 当前值, 手册 SSB=250kHz)
  * ================================================================ */
 #define BW_ENTRIES 21
-/* 等效双边带宽 = 2×SSB, 存储值 = kHz×10, 显示时除以10 */
-static const uint16_t bw_equiv_khz10[BW_ENTRIES] = {
-    52,   62,   78,   104,  125,  156,
-    208,  250,  313,  416,  500,  625,
-    833,  1000, 1250, 1667, 2000, 2500,
-    3333, 4000, 5000
-};
+/* 等效双边带宽 = 2×SSB = 640000/(Mant×2^(Exp+2)) [kHz×10]
+   除法用已链接的 __udivsi3, noinline 防止 -Os 内联两处导致 Flash 增加 */
 static const uint8_t bw_regval[BW_ENTRIES] = {
     0x17, 0x0F, 0x07, 0x16, 0x0E, 0x06,
     0x15, 0x0D, 0x05, 0x14, 0x0C, 0x04,
     0x13, 0x0B, 0x03, 0x12, 0x0A, 0x02,
     0x11, 0x09, 0x01
 };
+
+static uint16_t bw_khz10_from_idx(uint8_t idx) __attribute__((noinline));
+static uint16_t bw_khz10_from_idx(uint8_t idx)
+{
+    uint8_t r = bw_regval[idx];
+    uint16_t m = 16 + ((uint16_t)((r >> 3) & 3) << 2);  /* Mant: 16/20/24 */
+    return (uint16_t)(640000UL / ((uint32_t)m << ((r & 7) + 2)));
+}
 
 /* 查找寄存器值对应的 BW 索引, 找不到返回默认索引 */
 static int8_t bw_idx_from_reg(uint8_t regval)
@@ -305,6 +318,10 @@ typedef enum {
     BW_IDLE,       /* 正常浏览 */
     BW_SET_AFCBW,  /* 正在设置 AFCBW */
     BW_SET_RXBW,   /* 正在设置 RXBW */
+    BW_SET_RTHR,   /* 正在设置 RSSI 阈值 */
+    BW_SET_FLIP,   /* 正在设置 BitFlip */
+    BW_SET_MSB,    /* 正在设置 MSBcomp */
+    BW_SET_Ivrt,   /* 正在设置 ByteIvrt */
 } BW_EditState_t;
 
 static BW_EditState_t bw_edit_state = BW_IDLE;
@@ -314,35 +331,41 @@ static int8_t         bw_edit_idx = 0;     /* BW_ENTRIES 数组索引 */
 /* ================================================================
  *  SX1276 射频调试页面 (selection==3)
  *  7 槽 × 16px, 一次显示 3 槽. 全部从 X=0 开始.
- *  0:RSSI  1:AF(锁定频率)  2:BIAS(偏差)
- *  3:AFCBW  4:RXBW  5-10:小字寄存器明细(每slot 2个)
+ *  0:RSSI  1:AF  2:BIAS
+ *  3:AFCBW  4:RXBW  5:RThr
+ *  6:BitFlip  7:MSBcomp  8:ByteIvrt
+ *  9-11:小字寄存器明细(每slot 2个)
  * ================================================================ */
-#define SX1276_SLOTS   11
+#define SX1276_SLOTS   12
 #define SX1276_NV      3
 
-/* 短按K3可选中的槽范围: AFCBW=3, RXBW=4 */
+/* 短按K3可选中的槽 */
 #define BW_SELECTABLE_SLOT_AFCBW  3
 #define BW_SELECTABLE_SLOT_RXBW   4
+#define BW_SELECTABLE_SLOT_RTHR   5
+#define BW_SELECTABLE_SLOT_FLIP   6
+#define BW_SELECTABLE_SLOT_MSB    7
+#define BW_SELECTABLE_SLOT_IVRT   8
 
 static void bw_apply(int8_t idx, uint8_t reg_addr)
 {
+    SX1276_WriteReg(0x01, 0x01);  /* Standby: RegOpMode = FSK + Stdby */
+    Tick_DelayMs(1);
     SX1276_WriteReg(reg_addr, bw_regval[idx]);
+    SX1276_WriteReg(0x01, 0x05);  /* 重新进入 FSK 连续接收 */
+    Tick_DelayMs(2);               /* PLL 锁定裕量 */
 }
 
 static void draw_sx1276_page(void)
 {
     int16_t rssi = SX1276_ReadRSSI();
-    uint8_t ah = SX1276_ReadReg(0x15), al = SX1276_ReadReg(0x16);
+    uint8_t ah = SX1276_ReadReg(0x1B), al = SX1276_ReadReg(0x1C);
     int16_t afc = (int16_t)((ah << 8) | al);
     int32_t afc_hz = ((int32_t)afc * 15625) / 256;
     uint8_t op = SX1276_ReadReg(0x01), vr = SX1276_ReadReg(0x42), ln = SX1276_ReadReg(0x0C);
     uint8_t f1 = SX1276_ReadReg(0x06), f2 = SX1276_ReadReg(0x07), f3 = SX1276_ReadReg(0x08);
     uint8_t bh = SX1276_ReadReg(0x02), bl = SX1276_ReadReg(0x03);
     uint8_t fdev_h = SX1276_ReadReg(0x04), fdev_l = SX1276_ReadReg(0x05);
-    uint8_t bw = SX1276_ReadReg(0x12), pd = SX1276_ReadReg(0x1F);
-    uint8_t abw = SX1276_ReadReg(0x13), rc = SX1276_ReadReg(0x0D);
-    uint8_t di = SX1276_ReadReg(0x40);
-    uint8_t ok = SX1276_ReadReg(0x14);
 
     char line[28];
 
@@ -374,9 +397,8 @@ static void draw_sx1276_page(void)
             break;
         }
         case 3: {
-            uint8_t reg = SX1276_ReadReg(0x13);
-            int8_t bidx = bw_idx_from_reg(reg);
-            uint16_t bwv = bw_equiv_khz10[bidx];
+            int8_t bidx = (bw_edit_state == BW_SET_AFCBW) ? bw_edit_idx : bw_idx_from_reg(SX1276_ReadReg(0x13));
+            uint16_t bwv = bw_khz10_from_idx((uint8_t)bidx);
             uint8_t is_sel = (slot == content_row_start + 1) && (bw_edit_state == BW_IDLE);
             uint8_t is_edit = (bw_edit_state == BW_SET_AFCBW);
             if (is_sel || is_edit) {
@@ -396,9 +418,8 @@ static void draw_sx1276_page(void)
             break;
         }
         case 4: {
-            uint8_t reg = SX1276_ReadReg(0x12);
-            int8_t bidx = bw_idx_from_reg(reg);
-            uint16_t bwv = bw_equiv_khz10[bidx];
+            int8_t bidx = (bw_edit_state == BW_SET_RXBW) ? bw_edit_idx : bw_idx_from_reg(SX1276_ReadReg(0x12));
+            uint16_t bwv = bw_khz10_from_idx((uint8_t)bidx);
             uint8_t is_sel = (slot == content_row_start + 1) && (bw_edit_state == BW_IDLE);
             uint8_t is_edit = (bw_edit_state == BW_SET_RXBW);
             if (is_sel || is_edit) {
@@ -417,43 +438,242 @@ static void draw_sx1276_page(void)
             }
             break;
         }
-        case 5:
+        case 5: {
+            int16_t thr = (bw_edit_state == BW_SET_RTHR) ? (int16_t)bw_edit_idx : g_rssi_threshold;
+            uint8_t is_sel = (slot == content_row_start + 1) && (bw_edit_state == BW_IDLE);
+            uint8_t is_edit = (bw_edit_state == BW_SET_RTHR);
+            if (is_sel || is_edit) {
+                OLED_ShowChar(0, y, '>', OLED_8X16);
+                mini_sprintf(line, "RThr:%ddBm", thr);
+                if (is_edit) {
+                    uint8_t el = (uint8_t)strlen(line);
+                    line[el] = '*'; line[el+1] = '\0';
+                }
+                OLED_ShowString(8, y, line, OLED_8X16);
+            } else {
+                mini_sprintf(line, "RThr:%ddBm", thr);
+                OLED_ShowString(0, y, line, OLED_8X16);
+            }
+            break;
+        }
+        case 6: case 7: case 8: {
+            uint8_t is_edit = 0;
+            uint8_t val = 0;
+            if (slot==6) { is_edit=(bw_edit_state==BW_SET_FLIP); val=is_edit?(uint8_t)bw_edit_idx:(g_cfg_bit_flip?1:0); memcpy(line,"Flip",4); }
+            if (slot==7) { is_edit=(bw_edit_state==BW_SET_MSB);  val=is_edit?(uint8_t)bw_edit_idx:(g_cfg_msb_comp?1:0); memcpy(line,"MSB",3); }
+            if (slot==8) { is_edit=(bw_edit_state==BW_SET_Ivrt); val=is_edit?(uint8_t)bw_edit_idx:(g_cfg_byte_ivrt?1:0); memcpy(line,"Ivrt",4); }
+            uint8_t p = (slot==7)?3:4;
+            line[p++]=':'; line[p++]='0'+val; line[p]=0;
+            uint8_t sel = (slot==content_row_start+1 && bw_edit_state==BW_IDLE) || is_edit;
+            if (sel) { OLED_ShowChar(0,y,'>',OLED_8X16); if(is_edit){line[p]='*';line[p+1]=0;} OLED_ShowString(8,y,line,OLED_8X16); }
+            else { OLED_ShowString(0,y,line,OLED_8X16); }
+            break;
+        }
+        case 9:
             mini_sprintf(line, "OpMode:%02X", op);
             OLED_ShowString(0, y,     line, OLED_6X8);
             mini_sprintf(line, "Version:%02X", vr);
             OLED_ShowString(0, y + 8, line, OLED_6X8);
             break;
-        case 6:
+        case 10:
             mini_sprintf(line, "LNAGain:%02X", ln);
             OLED_ShowString(0, y,     line, OLED_6X8);
-            mini_sprintf(line, "Frequency:%02X%02X%02X", f1, f2, f3);
+            mini_sprintf(line, "Freq:%02X%02X%02X", f1, f2, f3);
             OLED_ShowString(0, y + 8, line, OLED_6X8);
             break;
-        case 7:
+        case 11:
             mini_sprintf(line, "BitRate:%02X%02X", bh, bl);
             OLED_ShowString(0, y,     line, OLED_6X8);
-            mini_sprintf(line, "FreqDeviation:%02X%02X", fdev_h, fdev_l);
-            OLED_ShowString(0, y + 8, line, OLED_6X8);
-            break;
-        case 8:
-            mini_sprintf(line, "RXBandwidth:%02X", bw);
-            OLED_ShowString(0, y,     line, OLED_6X8);
-            mini_sprintf(line, "AFCBandwidth:%02X", abw);
-            OLED_ShowString(0, y + 8, line, OLED_6X8);
-            break;
-        case 9:
-            mini_sprintf(line, "PreambleDetect:%02X", pd);
-            OLED_ShowString(0, y,     line, OLED_6X8);
-            mini_sprintf(line, "RxConfig:%02X", rc);
-            OLED_ShowString(0, y + 8, line, OLED_6X8);
-            break;
-        case 10:
-            mini_sprintf(line, "OOKPeak:%02X", ok);
-            OLED_ShowString(0, y,     line, OLED_6X8);
-            mini_sprintf(line, "DIOMapping:%02X", di);
+            mini_sprintf(line, "FreqDev:%02X%02X", fdev_h, fdev_l);
             OLED_ShowString(0, y + 8, line, OLED_6X8);
             break;
         }
+    }
+}
+
+/* ================================================================
+ *  格式化 km_post 带小数点和单位
+ *  out: 输出缓冲区 (至少 12 字节)
+ *  rec: 记录字节缓冲区
+ *  返回写入字符数
+ * ================================================================ */
+static uint8_t fmt_km_decimal(char *out, const uint8_t *rec)
+{
+    char kbuf[5];
+    uint8_t klen = 0;
+    for (uint8_t i = 0; i < 4 && klen < 4; i++) {
+        uint8_t b = rec[0x13 + i];
+        if (b >= '0' && b <= '9') kbuf[klen++] = (char)b;
+    }
+    if (klen == 0) return 0;
+    uint8_t n = 0;
+    if (klen >= 2) {
+        for (uint8_t i = 0; i < klen - 1; i++) out[n++] = kbuf[i];
+        out[n++] = '.';
+        out[n++] = kbuf[klen - 1];
+    } else {
+        out[n++] = '0';
+        out[n++] = '.';
+        out[n++] = kbuf[0];
+    }
+    out[n++] = ' '; out[n++] = 'k'; out[n++] = 'm';
+    return n;
+}
+
+/* ================================================================
+ *  数据记录列表页
+ *  显示格式: "> 12345 95 12345"  或 "  12345 95 12345"
+ *  每个字段恒定一个空格分割, 最大 15 字符, 不换行不滚动
+ * ================================================================ */
+static void draw_record_list_page(void)
+{
+    uint32_t count = LBJ_Log_GetCount();
+    if (count == 0) {
+        OLED_ShowGBString(8, 16, (const uint8_t *)"\xD4\xD9\xCE\xDE\xCA\xFD\xBE\xDD\x2E\x2E\x2E", OLED_8X16);
+        return;
+    }
+    uint8_t rec[LBJ_LOG_RECORD_SIZE];
+
+    for (int8_t i = 0; i < REC_LIST_ROWS; i++) {
+        int32_t off = rec_top_off + i;
+        if (off < 0 || (uint32_t)off >= count) break;
+
+        uint32_t flash_idx = count - 1 - (uint32_t)off;
+        if (!LBJ_Log_Read(flash_idx, rec)) continue;
+
+        uint8_t y = (uint8_t)(16 + i * 16);
+        char line[24];
+        uint8_t p = 0;
+
+        for (uint8_t j = 0; j < 8; j++) {
+            char c = (char)rec[0x09 + j];
+            if (c == 0 || c == (char)0xFF) break;
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                line[p++] = c;
+        }
+
+        line[p++] = ' ';
+
+        int16_t speed;
+        memcpy(&speed, rec + 0x11, 2);
+        if (speed != (int16_t)0xFFFF)
+            p += utoa16(line + p, (uint16_t)speed);
+
+        line[p++] = ' ';
+
+        for (uint8_t j = 0; j < 4; j++) {
+            char c = (char)rec[0x13 + j];
+            if (c >= '0' && c <= '9') line[p++] = c;
+        }
+        line[p] = '\0';
+
+        if ((uint32_t)off == (uint32_t)rec_sel_off) {
+            OLED_ShowChar(0, y, '>', OLED_8X16);
+            OLED_ShowString(8, y, line, OLED_8X16);
+        } else {
+            OLED_ShowString(8, y, line, OLED_8X16);
+        }
+    }
+}
+
+/* ================================================================
+ *  数据记录详情页 (无标题, 4 行全内容)
+ *  每行一个大字:
+ *    车次号 (纯数字)
+ *    速度 + "kph"
+ *    公里标 + decimal + "km"
+ *    车型+车号 (e.g. "HXD1-0123")
+ *    线路名 (e.g. "宝成线")
+ *  3~5 项, 可滚动
+ * ================================================================ */
+static void draw_record_detail_page(void)
+{
+    uint32_t count = LBJ_Log_GetCount();
+    if (count == 0) {
+        OLED_ShowGBString(16, 24, (const uint8_t *)"\xCE\xDE\xCA\xFD\xBE\xDD", OLED_8X16);
+        return;
+    }
+
+    uint32_t flash_idx = count - 1 - (uint32_t)rec_sel_off;
+    uint8_t rec[LBJ_LOG_RECORD_SIZE];
+    if (!LBJ_Log_Read(flash_idx, rec)) {
+        OLED_ShowGBString(16, 24, (const uint8_t *)"\xB6\xC1\xB3\xF6\xB4\xED\xCE\xF3", OLED_8X16);
+        return;
+    }
+
+    /* 计算总项数 */
+    uint8_t items = 3;
+    uint8_t has_ext = (rec[0x18] == 1);
+    uint8_t loco_valid = 0, route_valid = 0;
+    if (has_ext) {
+        for (uint8_t i = 0; i < 16; i++) {
+            if (rec[0x1F + i] != 0 && rec[0x1F + i] != 0xFF) { loco_valid = 1; break; }
+        }
+        for (uint8_t i = 0; i < 32; i++) {
+            if (rec[0x39 + i] != 0 && rec[0x39 + i] != 0xFF) { route_valid = 1; break; }
+        }
+        if (loco_valid) items++;
+        if (route_valid) items++;
+    }
+
+    for (int8_t i = 0; i < REC_DETAIL_ROWS; i++) {
+        int8_t slot = content_row_start + i;
+        if (slot < 0 || slot >= (int8_t)items) break;
+        uint8_t y = (uint8_t)(i * 16);
+        char line[36];
+        uint8_t p = 0;
+
+        switch (slot) {
+        case 0:
+            for (uint8_t j = 0; j < 8; j++) {
+                char c = (char)rec[0x09 + j];
+                if (c >= '0' && c <= '9') line[p++] = c;
+            }
+            break;
+
+        case 1: {
+            int16_t spd;
+            memcpy(&spd, rec + 0x11, 2);
+            if (spd != (int16_t)0xFFFF) {
+                p += (uint8_t)mini_sprintf(line, "%d kph", spd);
+            } else {
+                memcpy(line, "-- kph", 6); p += 6;
+            }
+            break;
+        }
+
+        case 2:
+            p = fmt_km_decimal(line, rec);
+            break;
+
+        case 3:
+            if (loco_valid) {
+                for (uint8_t j = 0; j < 16; j++) {
+                    char c = (char)rec[0x1F + j];
+                    if (c == 0 || c == (char)0xFF) break;
+                    line[p++] = c;
+                }
+                line[p++] = '-';
+                for (uint8_t j = 0; j < 8; j++) {
+                    char c = (char)rec[0x2F + j];
+                    if (c == 0 || c == (char)0xFF) break;
+                    line[p++] = c;
+                }
+            }
+            break;
+
+        case 4:
+            if (route_valid) {
+                for (uint8_t j = 0; j < 32; j++) {
+                    char c = (char)rec[0x39 + j];
+                    if (c == 0 || c == (char)0xFF) break;
+                    line[p++] = c;
+                }
+            }
+            break;
+        }
+        line[p] = '\0';
+        OLED_ShowGBString(0, y, (const uint8_t *)line, OLED_8X16);
     }
 }
 
@@ -488,7 +708,7 @@ static void draw_signal_detect_page(void)
 {
     const LBJ_Message_t *msg = LBJ_GetLatest();
     if (!msg || !msg->has_train_id) {
-        OLED_ShowGBString(8, 24, (const uint8_t *)"\xB5\xC8\xB4\xFD\xD0\xC5\xBA\xC5\x2E\x2E\x2E", OLED_8X16);
+        OLED_ShowGBString(8, 16, (const uint8_t *)"\xB5\xC8\xB4\xFD\xD0\xC5\xBA\xC5\x2E\x2E\x2E", OLED_8X16);
         return;
     }
 
@@ -504,6 +724,11 @@ static void draw_signal_detect_page(void)
             memcpy(buf + p, gb_l_cs, 4); p += 4;
             buf[p++] = ':'; buf[p++] = ' ';
             {
+                /* 车次前缀 (Z/T/K/G/C/D 等) */
+                uint8_t plen = 0;
+                while (msg->prefix[plen]) plen++;
+                if (plen > 2) plen = 2;
+                if (plen) { memcpy(buf + p, msg->prefix, plen); p += plen; }
                 uint8_t tl = (uint8_t)strlen(msg->train_id);
                 if (tl > 30) tl = 30;
                 memcpy(buf + p, msg->train_id, tl); p += tl;
@@ -578,11 +803,6 @@ static void draw_signal_detect_page(void)
     }
 }
 
-static void page_other_debug(char rows[][CONTENT_LEN], uint8_t *cnt)
-{
-    *cnt = 0;
-}
-
 static void (*const page_callbacks[MENU_ITEM_COUNT])(char[][CONTENT_LEN], uint8_t *) = {
     page_sys_status,     // 0: 系统状态
     0,                   // 1: 信号检测 (draw_page 内自定义绘制)
@@ -591,7 +811,7 @@ static void (*const page_callbacks[MENU_ITEM_COUNT])(char[][CONTENT_LEN], uint8_
     page_gps_debug,      // 4: 定位调试
     page_storage_mgmt,   // 5: 存储管理
     0,                   // 6: 网络配置
-    page_other_debug,    // 7: 其他测试
+    0,                   // 7: 其他测试
 };
 
 /*=============================================================================
@@ -599,6 +819,14 @@ static void (*const page_callbacks[MENU_ITEM_COUNT])(char[][CONTENT_LEN], uint8_
  *===========================================================================*/
 static void draw_page(void)
 {
+    /* 详情页: 无标题, 全屏内容 */
+    if (selection == 2 && rec_show_detail) {
+        OLED_Clear();
+        draw_record_detail_page();
+        OLED_Update();
+        return;
+    }
+
     char buf[36];
     make_numbered(buf, sizeof(buf), selection);
     uint8_t total = 0;
@@ -611,6 +839,8 @@ static void draw_page(void)
 
     if (selection == 1) {
         draw_signal_detect_page();
+    } else if (selection == 2) {
+        draw_record_list_page();
     } else if (selection == 3) {
         draw_sx1276_page();
     } else if (selection == 7) {
@@ -645,26 +875,72 @@ static void draw_page(void)
  *===========================================================================*/
 static void page_scroll_up(void) {
     if (bw_edit_state != BW_IDLE) {
-        int8_t new_idx = bw_edit_idx + 1;
-        if (new_idx < BW_ENTRIES) {
-            bw_edit_idx = new_idx;
-            uint8_t reg_addr = (bw_edit_state == BW_SET_AFCBW) ? 0x13 : 0x12;
-            bw_apply(bw_edit_idx, reg_addr);
+        if (bw_edit_state == BW_SET_RTHR) {
+            if (bw_edit_idx < -50) { bw_edit_idx++; needs_redraw = 1; }
+        } else if (bw_edit_state == BW_SET_FLIP || bw_edit_state == BW_SET_MSB || bw_edit_state == BW_SET_Ivrt) {
+            bw_edit_idx ^= 1; needs_redraw = 1;
+        } else {
+            if (bw_edit_idx + 1 < BW_ENTRIES) { bw_edit_idx++; needs_redraw = 1; }
+        }
+        return;
+    }
+    if (selection == 2 && !rec_show_detail) {
+        if (rec_sel_off > 0) { rec_sel_off--;
+            if (rec_sel_off < rec_top_off) rec_top_off = rec_sel_off;
             needs_redraw = 1;
         }
         return;
     }
+    if (selection == 2 && rec_show_detail) {
+        if (content_row_start > 0) { content_row_start--; needs_redraw = 1; }
+        return;
+    }
     if (content_row_start > 0) { content_row_start--; needs_redraw = 1; }
 }
+
 static void page_scroll_down(void) {
     if (bw_edit_state != BW_IDLE) {
-        int8_t new_idx = bw_edit_idx - 1;
-        if (new_idx >= 0) {
-            bw_edit_idx = new_idx;
-            uint8_t reg_addr = (bw_edit_state == BW_SET_AFCBW) ? 0x13 : 0x12;
-            bw_apply(bw_edit_idx, reg_addr);
+        if (bw_edit_state == BW_SET_RTHR) {
+            if (bw_edit_idx > -120) { bw_edit_idx--; needs_redraw = 1; }
+        } else if (bw_edit_state == BW_SET_FLIP || bw_edit_state == BW_SET_MSB || bw_edit_state == BW_SET_Ivrt) {
+            bw_edit_idx ^= 1; needs_redraw = 1;
+        } else {
+            if (bw_edit_idx - 1 >= 0) { bw_edit_idx--; needs_redraw = 1; }
+        }
+        return;
+    }
+    if (selection == 2 && !rec_show_detail) {
+        /* 记录列表: K2(下)=向更旧(列表底部)移动 */
+        uint32_t cnt = LBJ_Log_GetCount();
+        if (cnt > 0 && rec_sel_off < (int32_t)(cnt - 1)) {
+            rec_sel_off++;
+            if (rec_sel_off > rec_top_off + REC_LIST_ROWS - 1)
+                rec_top_off = rec_sel_off - REC_LIST_ROWS + 1;
             needs_redraw = 1;
         }
+        return;
+    }
+    if (selection == 2 && rec_show_detail) {
+        /* 详情页: 滚动 */
+        uint32_t cnt = LBJ_Log_GetCount();
+        if (cnt == 0) return;
+        uint32_t flash_idx = cnt - 1 - (uint32_t)rec_sel_off;
+        if (flash_idx >= cnt) return;
+        uint8_t rec[LBJ_LOG_RECORD_SIZE];
+        uint8_t items = 3;
+        if (LBJ_Log_Read(flash_idx, rec)) {
+            uint8_t has_ext = (rec[0x18] == 1);
+            uint8_t lv = 0, rv = 0;
+            if (has_ext) {
+                for (uint8_t i = 0; i < 16; i++)
+                    if (rec[0x1F + i] != 0 && rec[0x1F + i] != 0xFF) { lv = 1; break; }
+                for (uint8_t i = 0; i < 32; i++)
+                    if (rec[0x39 + i] != 0 && rec[0x39 + i] != 0xFF) { rv = 1; break; }
+                if (lv) items++;
+                if (rv) items++;
+            }
+        }
+        if (content_row_start < (int8_t)items - REC_DETAIL_ROWS) { content_row_start++; needs_redraw = 1; }
         return;
     }
     if (selection == 1) {
@@ -692,13 +968,6 @@ static void handle_keys(void)
 {
     uint8_t k1 = Key_IsPressed(KEY_K1), k2 = Key_IsPressed(KEY_K2), k3 = Key_IsPressed(KEY_K3);
     uint32_t now = tick_ms;
-    static uint8_t _dbg_once = 0;
-    if (!_dbg_once) {
-        _dbg_once = 1;
-        char _dbgbuf[32];
-        mini_sprintf(_dbgbuf, "[KEY] k1=%d k2=%d k3=%d ms=%lu\r\n", k1, k2, k3, (unsigned long)now);
-        BLE_SendString((const uint8_t *)_dbgbuf);
-    }
 
     if (menu_state == MENU_LIST) {
         if (k1) {
@@ -735,23 +1004,34 @@ static void handle_keys(void)
                 k3_suppress_release = 0;
             }
             if (k3 && prev_k3 && now - k3_press_ms >= KEY_LONG_PRESS_MS && k3_suppress_release == 0) {
-                /* 长按: 不保存, 恢复备份 */
-                uint8_t reg_addr = (bw_edit_state == BW_SET_AFCBW) ? 0x13 : 0x12;
-                SX1276_WriteReg(reg_addr, bw_edit_backup);
+                /* 长按: 不保存, 退出编辑模式 */
+                if (bw_edit_state == BW_SET_FLIP) g_cfg_bit_flip = bw_edit_backup ? true : false;
+                if (bw_edit_state == BW_SET_MSB)  g_cfg_msb_comp = bw_edit_backup ? true : false;
+                if (bw_edit_state == BW_SET_Ivrt) g_cfg_byte_ivrt = bw_edit_backup ? true : false;
                 bw_edit_state = BW_IDLE;
                 needs_redraw = 1;
                 k3_suppress_release = 2;
-                BLE_SendString((const uint8_t *)"[BW] cancel\r\n");
                 prev_k3 = k3;
                 return;
             }
             if (!k3 && prev_k3 && k3_suppress_release == 0) {
-                /* 短按释放: 保存退出 */
-                SX1276_SaveBwConfig();
+                /* 短按释放: 保存并退出 */
+                if (bw_edit_state == BW_SET_RTHR) {
+                    RSSI_Threshold_Save(bw_edit_idx);
+                } else if (bw_edit_state >= BW_SET_FLIP) {
+                if (bw_edit_state == BW_SET_FLIP) g_cfg_bit_flip = bw_edit_idx ? true : false;
+                if (bw_edit_state == BW_SET_MSB)  g_cfg_msb_comp = bw_edit_idx ? true : false;
+                if (bw_edit_state == BW_SET_Ivrt) g_cfg_byte_ivrt = bw_edit_idx ? true : false;
+                bit_capture_reset();
+                RSSI_Threshold_Save(g_rssi_threshold);
+                } else {
+                    uint8_t reg_addr = (bw_edit_state == BW_SET_AFCBW) ? 0x13 : 0x12;
+                    bw_apply(bw_edit_idx, reg_addr);
+                    SX1276_SaveBwConfig();
+                }
                 bw_edit_state = BW_IDLE;
                 needs_redraw = 1;
                 k3_suppress_release = 1;
-                BLE_SendString((const uint8_t *)"[BW] saved\r\n");
                 prev_k3 = k3;
                 return;
             }
@@ -770,20 +1050,80 @@ static void handle_keys(void)
                 bw_edit_backup = SX1276_ReadReg(0x13);
                 bw_edit_idx = bw_idx_from_reg(bw_edit_backup);
                 content_row_start = BW_SELECTABLE_SLOT_AFCBW - 1;
-                k3_press_ms = now;
-                k3_suppress_release = 1;
-                needs_redraw = 1;
-                BLE_SendString((const uint8_t *)"[BW] enter AFCBW\r\n");
+                k3_press_ms = now; k3_suppress_release = 1; needs_redraw = 1;
             } else if (sel_slot == BW_SELECTABLE_SLOT_RXBW) {
                 bw_edit_state = BW_SET_RXBW;
                 bw_edit_backup = SX1276_ReadReg(0x12);
                 bw_edit_idx = bw_idx_from_reg(bw_edit_backup);
                 content_row_start = BW_SELECTABLE_SLOT_RXBW - 1;
-                k3_press_ms = now;
-                k3_suppress_release = 1;
-                needs_redraw = 1;
-                BLE_SendString((const uint8_t *)"[BW] enter RXBW\r\n");
+                k3_press_ms = now; k3_suppress_release = 1; needs_redraw = 1;
+            } else if (sel_slot == BW_SELECTABLE_SLOT_RTHR) {
+                bw_edit_state = BW_SET_RTHR;
+                bw_edit_backup = (uint8_t)(int8_t)g_rssi_threshold;
+                bw_edit_idx = g_rssi_threshold;
+                content_row_start = BW_SELECTABLE_SLOT_RTHR - 1;
+                k3_press_ms = now; k3_suppress_release = 1; needs_redraw = 1;
+            } else if (sel_slot >= BW_SELECTABLE_SLOT_FLIP && sel_slot <= BW_SELECTABLE_SLOT_IVRT) {
+                uint8_t val;
+                if (sel_slot==6) val=g_cfg_bit_flip?1:0;
+                else if (sel_slot==7) val=g_cfg_msb_comp?1:0;
+                else val=g_cfg_byte_ivrt?1:0;
+                bw_edit_state = (BW_EditState_t)(BW_SET_FLIP + (sel_slot - BW_SELECTABLE_SLOT_FLIP));
+                bw_edit_backup = val; bw_edit_idx = (int8_t)val;
+                content_row_start = sel_slot - 1;
+                k3_press_ms = now; k3_suppress_release = 1; needs_redraw = 1;
             }
+        }
+    }
+
+    /* ================================================================
+     * 数据记录页 (selection == 2) K3 处理
+     * 列表: 短按=进入详情, 长按=返回主菜单
+     * 详情: 长按=返回列表
+     * ================================================================ */
+    if (selection == 2 && menu_state == MENU_PAGE) {
+        if (rec_show_detail) {
+            /* 详情模式 */
+            if (k3 && !prev_k3) { k3_press_ms = now; k3_suppress_release = 0; }
+            if (k3 && prev_k3 && now - k3_press_ms >= KEY_LONG_PRESS_MS && k3_suppress_release == 0) {
+                rec_show_detail = 0; content_row_start = 0; needs_redraw = 1; k3_suppress_release = 2;
+                prev_k3 = k3;
+                return;
+            }
+            if (!k3 && prev_k3 && k3_suppress_release == 0) {
+                k3_suppress_release = 1; /* 消费短按 */
+            }
+            if (!k3 && prev_k3 && k3_suppress_release == 2) {
+                k3_suppress_release = 0;
+            }
+            prev_k3 = k3;
+            return;
+        } else {
+            /* 列表模式 */
+            if (k3 && !prev_k3) { k3_press_ms = now; k3_suppress_release = 0; }
+            if (k3 && prev_k3 && now - k3_press_ms >= KEY_LONG_PRESS_MS && k3_suppress_release == 0) {
+                menu_state = MENU_LIST; needs_redraw = 1; k3_suppress_release = 2;
+                prev_k3 = k3;
+                return;
+            }
+            if (!k3 && prev_k3 && k3_suppress_release == 0) {
+                if (LBJ_Log_GetCount() > 0) {
+                    rec_show_detail = 1; content_row_start = 0; needs_redraw = 1;
+                }
+                k3_suppress_release = 1;
+                prev_k3 = k3;
+                return;
+            }
+            if (!k3 && prev_k3 && k3_suppress_release == 2) {
+                k3_suppress_release = 0;
+            }
+            if (k3 && k3_suppress_release == 2) {
+                /* 刚从详情长按返回, 按键还未释放, 阻止落到标准 handler 误触发回主菜单 */
+                prev_k3 = k3;
+                return;
+            }
+            prev_k3 = k3;
+            /* 不 return, 让后面的标准 K3 逻辑处理 MENU_LIST 情况(skip by selection!=3 check) */
         }
     }
 
@@ -796,6 +1136,7 @@ static void handle_keys(void)
         }
         if (!k3 && prev_k3 && !k3_suppress_release && menu_state == MENU_LIST) {
             menu_state = MENU_PAGE; needs_redraw = 1; content_row_start = 0;
+            if (selection == 2) { rec_show_detail = 0; rec_sel_off = 0; rec_top_off = 0; uint32_t _c = LBJ_Log_GetCount(); if (_c > 0) rec_sel_off = 0; }
         }
     } else {
         /* 射频调试页: 只有不在 BW 编辑状态时才允许长按返回 */
@@ -807,6 +1148,7 @@ static void handle_keys(void)
         }
         if (!k3 && prev_k3 && !k3_suppress_release && menu_state == MENU_LIST) {
             menu_state = MENU_PAGE; needs_redraw = 1; content_row_start = 0;
+            if (selection == 2) { rec_show_detail = 0; rec_sel_off = 0; rec_top_off = 0; uint32_t _c = LBJ_Log_GetCount(); if (_c > 0) rec_sel_off = 0; }
         }
     }
     prev_k3 = k3;
@@ -822,6 +1164,7 @@ void Menu_Init(void)
     prev_k1 = prev_k2 = prev_k3 = 0;
     k3_suppress_release = 0; content_row_start = 0; page_refresh_ms = 0;
     bw_edit_state = BW_IDLE;
+    rec_show_detail = 0; rec_sel_off = 0; rec_top_off = 0;
     memset(scroll_x, 0, sizeof(scroll_x));
     memset(scroll_dir, 0, sizeof(scroll_dir));
     menu_state = MENU_SPLASH;
@@ -846,7 +1189,6 @@ void Menu_Task(void)
             static uint16_t splash_cnt = 0;
             if (tick_ms - splash_start >= SPLASH_DURATION_MS || ++splash_cnt > 500) {
                 menu_state = MENU_LIST; needs_redraw = 1;
-                BLE_SendString((const uint8_t *)"[MENU] splash->list\r\n");
             }
         }
         break;

@@ -32,15 +32,16 @@ void     SX1276_SetChannel(uint8_t ch);
 /* 重新进入接收（若因错误切出模式可调用） */
 void     SX1276_EnterRx(void);
 
+/* 重启接收器以重新触发 AFC (Standby → Rx)
+   由 RSSI 跳变检测驱动，确保 AFC 只在有信号时才运行 */
+void     SX1276_ReEnterRx(void);
+
 /* 读取当前 RSSI（dBm，近似值） */
 int16_t  SX1276_ReadRSSI(void);
 
 /* 调试用寄存器访问 */
 void     SX1276_WriteReg(uint8_t addr, uint8_t val);
 uint8_t  SX1276_ReadReg(uint8_t addr);
-
-/* 自检：回读关键寄存器，通过 BLE 输出结果 */
-void     SX1276_SelfTest(uint8_t (*send)(const uint8_t *data, uint16_t len));
 
 /* 从 W25Q64 加载/保存带宽配置 (RegRxBw / RegAfcBw) */
 void     SX1276_LoadBwConfig(void);

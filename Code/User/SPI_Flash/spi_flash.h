@@ -42,10 +42,24 @@
 #define FLASH_PART_FONT_ADDR       0x104000
 #define FLASH_PART_FONT_SIZE       0x100000     /* 1 MB */
 
-#define FLASH_PART_LBJ_ADDR        0x204000
-#define FLASH_PART_LBJ_SIZE        (SPI_FLASH_TOTAL_SIZE - FLASH_PART_LBJ_ADDR)  /* ~5.9 MB */
+/* LBJ 分区 (W25Q64_分区规划.md) */
+#define FLASH_PART_LBJ_ADDR        0x504000
+#define FLASH_PART_LBJ_SIZE       (SPI_FLASH_TOTAL_SIZE - FLASH_PART_LBJ_ADDR)  /* 3,129,344 B */
+#define LBJ_LOG_PAGE_COUNT         ((FLASH_PART_LBJ_SIZE - 256) / SPI_FLASH_PAGE_SIZE)  /* 12,224 页 */
+#define LBJ_LOG_MAX_RECORDS       (LBJ_LOG_PAGE_COUNT * 2)                       /* 24,448 条 */
+
+/* 目录在分区起始 0x504000 */
+#define LBJ_LOG_DIR_OFFSET         0
+/* 记录区从分区起始+256字节处开始（同一页的后半部分） */
+#define LBJ_LOG_RECORDS_OFFSET     256
+/* 每条记录字节数（不含页内填充） */
+#define LBJ_LOG_RECORD_SIZE        114
 
 #define FLASH_SECTOR_ALIGN(addr)   ((addr) & ~(SPI_FLASH_SECTOR_SIZE - 1))
+
+/* RSSI 阈值存储 (位于配置分区第二个扇区起始, 避免被 BW config 擦除波及) */
+#define FLASH_PART_THRESHOLD_ADDR   0x001000
+#define THRESHOLD_CONFIG_MAGIC      0x52535448  /* "RSTH" */
 
 /* 配置分区数据结构 (FLASH_PART_CONFIG_ADDR = 0x000000) */
 #define CONFIG_MAGIC            0x53584257  /* "SXBW" */

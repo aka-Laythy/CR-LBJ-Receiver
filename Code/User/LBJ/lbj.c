@@ -64,8 +64,9 @@ static uint8_t bcd_to_nibble(char c) {
  *  Session 管理 (按车次号关联基本帧和扩展帧)
  * ================================================================ */
 
-static uint8_t hex_pair_to_byte(const char *hex, uint8_t idx) {
-    return (uint8_t)((hex[idx] << 4) | hex[idx + 1]);
+static uint8_t hex_pair_to_byte(const char *nibbles, uint8_t idx) {
+    /* nibbles[] 存放的是 0..15 的二进制 nibble 值，不是 ASCII hex 字符。 */
+    return (uint8_t)((nibbles[idx] << 4) | nibbles[idx + 1]);
 }
 
 typedef struct {
@@ -184,7 +185,7 @@ static void parse_extended(const char *text, uint8_t len, Session_t *s) {
     uint8_t buf_len   = (len > 50) ? 50 : len;
     const char *buf = text + buf_start;
 
-    /* 转为 hex nibble 字符串 */
+    /* 转为 nibble 数组：每个元素是 0..15 的值，不是 ASCII hex 字符串。 */
     char ih[52];
     uint8_t ih_len = 0;
     for (uint8_t i = 0; i < buf_len && ih_len < 50; i++) {
@@ -224,13 +225,16 @@ static void parse_extended(const char *text, uint8_t len, Session_t *s) {
         s->loco_number[ni] = '\0';
     }
 
-    /* 线路名: hex[14:30] → GBK 字节 */
+    /* 线路名: hex[14:30] → GBK 字节, 遇非法 GBK 即截断 */
     if (ih_len >= 30) {
         uint8_t rlen = 0;
-        for (uint8_t i = 14; i + 1 < ih_len && rlen < 31; i += 2) {
+        for (uint8_t i = 14; i + 1 < ih_len && rlen < 30; i += 2) {
             uint8_t b = hex_pair_to_byte(ih, i);
-            if (b == 0x00 || b == 0xFF) continue;
+            if (b == 0x00 || b == 0xFF || b < 0x81) break;   /* 非 GBK 首字节 → 截断 */
+            uint8_t b2 = hex_pair_to_byte(ih, i + 1);
+            if (b2 < 0x40 || b2 == 0x7F || b2 > 0xFE) break; /* 非法尾字节 → 截断 */
             s->route_gbk[rlen++] = b;
+            s->route_gbk[rlen++] = b2;
         }
         s->route_gbk[rlen] = '\0';
         s->route_gbk_len = rlen;
@@ -253,7 +257,8 @@ void LBJ_ParsePOCSAG(uint32_t ric, uint8_t function,
     /* 时钟校准 RIC → 忽略 */
     if (ric == LBJ_RIC_CLOCK) return;
 
-    bool is_basic    = (ric == LBJ_RIC_APPROACH && len >= 13);
+    /* 基本帧: TTTTT' 'SSS' 'KKKKK (15 字符, with spaces as field separators) */
+    bool is_basic    = (ric == LBJ_RIC_APPROACH && len >= 15);
     bool is_merged   = (ric == LBJ_RIC_APPROACH && len >= 65);
     bool is_extended = (ric == LBJ_RIC_EXTENDED && len < 65);
 
@@ -264,7 +269,7 @@ void LBJ_ParsePOCSAG(uint32_t ric, uint8_t function,
     if (is_basic || is_merged) {
         char tid[8] = "";
         uint8_t tj = 0;
-        /* 车次号 0..4, 只取数字和字母 */
+        /* 车次号 text[0..4], 只取数字和字母 */
         for (uint8_t i = 0; i < 5 && i < len && tj < 7; i++) {
             char c = text[i];
             if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
@@ -285,22 +290,22 @@ void LBJ_ParsePOCSAG(uint32_t ric, uint8_t function,
         s->direction = function;
         s->last_ms = tick_ms;
 
-        /* 速度 5..7 */
+        /* 速度 text[6..8], 右对齐, 空格为前导零 */
         {
             char sp[4] = {0};
             uint8_t sj = 0;
-            for (uint8_t i = 5; i < 8 && i < len && sj < 3; i++) {
+            for (uint8_t i = 6; i < 9 && i < len && sj < 3; i++) {
                 if (text[i] >= '0' && text[i] <= '9') sp[sj++] = text[i];
             }
             sp[sj] = '\0';
             if (sj > 0) strncpy(s->speed_str, sp, sizeof(s->speed_str) - 1);
         }
 
-        /* 公里标 8..12 */
+        /* 公里标 text[10..14], 右对齐, 空格为前导零 */
         {
             char km[8] = {0};
             uint8_t kj = 0;
-            for (uint8_t i = 8; i < 13 && i < len && kj < 7; i++) {
+            for (uint8_t i = 10; i < 15 && i < len && kj < 7; i++) {
                 if (text[i] >= '0' && text[i] <= '9') km[kj++] = text[i];
             }
             km[kj] = '\0';

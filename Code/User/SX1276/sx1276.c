@@ -23,8 +23,12 @@
 #define REG_PREAMBLEDET         0x1F
 #define REG_SYNCCONFIG          0x27
 #define REG_PACKETCONFIG1       0x30
+#define REG_PACKETCONFIG2       0x31
 #define REG_PAYLOADLENGTH       0x32
 #define REG_OOKPEAK             0x14
+#define REG_AFCFEI              0x1A
+#define REG_AFCVALUE_MSB        0x1B
+#define REG_AFCVALUE_LSB        0x1C
 #define REG_DIOMAPPING1         0x40
 #define REG_DIOMAPPING2         0x41
 #define REG_VERSION             0x42
@@ -104,6 +108,13 @@ void SX1276_EnterRx(void)
     Tick_DelayMs(2);  /* PLL 锁定裕量 */
 }
 
+void SX1276_ReEnterRx(void)
+{
+    SX1276_WriteReg(REG_OPMODE, OPMODE_STDBY | OPMODE_MODEM_FSK);
+    Tick_DelayMs(1);
+    SX1276_EnterRx();
+}
+
 /* ================================================================
  *  初始化：配置为 FSK 连续模式，DIO1=DCLK, DIO2=DATA
  *  返回 SX1276_OK 或 SX1276_ERR_NO_CHIP
@@ -136,14 +147,11 @@ int8_t SX1276_Init(void)
     SX1276_WriteReg(REG_RXBW,  RXBW_10K4);
 
     /* AFC 带宽: 0x01 → 手册 250.0 kHz SSB, 等效总通道约 500 kHz
-       只负责 AFC 阶段捕获大频偏, 不决定信号选通
-       捕获范围 ±250 kHz — 覆盖实测 ±130 kHz 绰绰有余
-       RegRxBw(10.4 kHz SSB) 才是通信阶段通道滤波器,
-       AFC 完成后接收机自动回到窄带通信带宽 */
+       只负责 AFC 阶段捕获大频偏, 不决定信号选通 */
     SX1276_WriteReg(REG_AFCBW, 0x01);
 
-    /* LNA: AGC 自动管理增益, 开启高频助推 */
-    SX1276_WriteReg(REG_LNA, 0x21);
+    /* LNA: AGC 自动管理增益, 开启高频 LNA 升压(150%) */
+    SX1276_WriteReg(REG_LNA, 0x23);
 
     /* 前导码检测: 2 bytes, tolerance 10, 启用检测器 */
     SX1276_WriteReg(REG_PREAMBLEDET, 0xAA);
@@ -155,21 +163,28 @@ int8_t SX1276_Init(void)
     SX1276_WriteReg(REG_PACKETCONFIG1, 0x00);
     SX1276_WriteReg(REG_PAYLOADLENGTH, 64);
 
+    /* 连续模式 (DataMode=0) — 使 DIO1=DCLK, DIO2=DATA 正常工作 */
+    SX1276_WriteReg(REG_PACKETCONFIG2, 0x00);
+
     /* DIO 映射: DIO1=DCLK, DIO2=DATA */
     SX1276_WriteReg(REG_DIOMAPPING1, 0xC0);
     SX1276_WriteReg(REG_DIOMAPPING2, 0x00);
 
-    /* Rx 启动选项: AgcAutoOn=1, 前导码检测启动 */
-    SX1276_WriteReg(REG_RXCONFIG, 0x09);
+    /* Rx 启动选项: AfcAutoOn=1, AgcAutoOn=1, RxTrigger=RSSI */
+    SX1276_WriteReg(REG_RXCONFIG, 0x19);
+
+    /* AFC 控制 (RegAfcFei): 清除旧值 + 每次 AFC 自动清零 */
+    SX1276_WriteReg(REG_AFCFEI, 0x02);   /* AfcClear=1, 清除 AFC 寄存器 */
+    SX1276_WriteReg(REG_AFCFEI, 0x01);   /* AfcAutoClearOn=1, 每次 AFC 自动清零后重测 */
 
     /* Bit同步器默认开启(RegOokPeak bit5=1), 显式确认 */
     SX1276_WriteReg(REG_OOKPEAK, 0x28);
 
-    /* 进入连续接收 */
-    SX1276_EnterRx();
-
     /* 从 Flash 加载保存的带宽配置 (若有效则覆盖当前 RegRxBw/RegAfcBw) */
     SX1276_LoadBwConfig();
+
+    /* 进入连续接收 */
+    SX1276_EnterRx();
 
     return SX1276_OK;
 }
@@ -237,45 +252,4 @@ void SX1276_SetChannel(uint8_t ch)
     SX1276_EnterRx();
 }
 
-/* ================================================================
- *  自检：回读关键寄存器并与期望值比对
- * ================================================================ */
-void SX1276_SelfTest(uint8_t (*send)(const uint8_t *data, uint16_t len))
-{
-    char buf[128];
-    uint8_t v;
-    int n = 8;
-    memcpy(buf, "[DIAG]\r\n", 8);
 
-    v = SX1276_ReadReg(REG_VERSION);
-    n += 8; buf[8]=' '; buf[9]='V'; buf[10]='e'; buf[11]='r'; buf[12]='='; buf[13]="0123456789ABCDEF"[v>>4]; buf[14]="0123456789ABCDEF"[v&0xF]; buf[15]=0;
-
-    v = SX1276_ReadReg(REG_OPMODE);
-    buf[n++]=' '; buf[n++]='O'; buf[n++]='P'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    v = SX1276_ReadReg(REG_RXCONFIG);
-    buf[n++]=' '; buf[n++]='R'; buf[n++]='C'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    v = SX1276_ReadReg(REG_RXBW);
-    buf[n++]=' '; buf[n++]='B'; buf[n++]='W'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    v = SX1276_ReadReg(REG_DIOMAPPING1);
-    buf[n++]=' '; buf[n++]='D'; buf[n++]='I'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    v = SX1276_ReadReg(REG_PREAMBLEDET);
-    buf[n++]=' '; buf[n++]='P'; buf[n++]='D'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    v = SX1276_ReadReg(REG_RSSIVALUE);
-    buf[n++]=' '; buf[n++]='R'; buf[n++]='I'; buf[n++]='=';
-    buf[n++]="0123456789ABCDEF"[v>>4]; buf[n++]="0123456789ABCDEF"[v&0xF];
-
-    buf[n++]='\r'; buf[n++]='\n';
-    buf[n] = '\0';
-
-    send((const uint8_t *)buf, (uint16_t)n);
-}

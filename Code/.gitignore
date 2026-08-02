@@ -1,39 +1,38 @@
-# ===== 编译输出 =====
+# ===== MounRiver Studio 构建产物 =====
 obj/
 *.o
 *.d
+*.lst
+*.map
 *.elf
 *.hex
 *.bin
-*.lst
-*.map
-*.su
-*.lib
+*.mk
 
-# ===== AI 工具（Aider / Kilo）=====
-.aider*
-.kilo/
-
-# ===== 工作区文件（本地独有）=====
-CR-LBJ-Receiver-CH32V005-proj.code-workspace
-
-# ===== 规范 / 工作流 =====
+# ===== IDE / 编辑器本地配置 =====
+# .mrs/ 含绝对路径的 launch.json 与工作区状态，不跨机器共享
+.mrs/
+.vscode/
 .spec-workflow/
+*.code-workspace
+# .template 是 MRS 创建工程时的向导信息快照，与 .wvproj 内容重复，非打开必需
+.template
+# 注意：*.wvproj（MRS2 工程主文件）与 *.launch（可移植调试配置）需保留入库，勿忽略
 
-# ===== Python 构建缓存 =====
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-dist/
-build/
-
-# ===== 非代码数据文件 =====
-0-AI_Files/
-
-# ===== Kilo / Agent 配置 =====
+# ===== Windows 系统文件 =====
+Thumbs.db
+desktop.ini
 AGENTS.md
 kilo.json
 
-# ===== 其他非代码文件 =====
-*.pdf
+# ===== Python / Flet / Flutter 构建产物 =====
+__pycache__/
+*.pyc
+tools/Android_upload_LBJ_from_device/build/
+
+# ===== 本地资料库（数据手册等，体积大） =====
+0-AI_Files/
+
+# ===== 设备导出的现场数据（可能含敏感信息） =====
+tools/upload_LBJ_from_device/*.txt
+tools/upload_LBJ_from_device/*.xlsx

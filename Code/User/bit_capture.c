@@ -1,4 +1,5 @@
 #include "bit_capture.h"
+#include "main.h"
 #include <ch32v00X.h>
 
 /* ================================================================
@@ -54,7 +55,7 @@ void bit_capture_init(void)
     /* PA1 → EXTI_Line1 */
     GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource1);
 
-    /* EXTI1: 上升沿中断 (DATA 在 DCLK 上升沿有效) */
+    /* EXTI1: 上升沿中断 (数据手册: DATA 在 DCLK 上升沿采样, 下降沿更新) */
     e.EXTI_Line    = EXTI_Line1;
     e.EXTI_Mode    = EXTI_Mode_Interrupt;
     e.EXTI_Trigger = EXTI_Trigger_Rising;
@@ -82,8 +83,13 @@ void bit_capture_isr(void)
 
     bit = (GPIO_ReadInputDataBit(DATA_PORT, DATA_PIN) != Bit_RESET) ? 1 : 0;
 
-    /* MSB-first: 先收到的 bit 是字节高位 */
-    cur_byte = (cur_byte << 1) | bit;
+    if (g_cfg_bit_flip) bit ^= 1;
+
+    if (g_cfg_msb_comp) {
+        cur_byte = (cur_byte >> 1) | (bit << 7);
+    } else {
+        cur_byte = (cur_byte << 1) | bit;
+    }
     bit_count++;
 
     if (bit_count >= 8) {

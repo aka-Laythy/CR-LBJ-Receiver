@@ -1,5 +1,6 @@
 #include "pocsag.h"
 #include "Tick.h"
+#include "main.h"
 
 /* ================================================================
  *  POCSAG 协议常量
@@ -52,6 +53,7 @@ static uint8_t nibble_reverse(uint8_t n)
 static uint8_t  raw_buf[POCSAG_RAW_BUF_SIZE];
 static uint16_t raw_write = 0;
 static uint16_t raw_read  = 0;
+static uint16_t raw_overflow = 0;
 
 static inline uint16_t raw_available(void)
 {
@@ -82,6 +84,11 @@ typedef struct {
 
 static POCSAG_MsgState_t g_msg = {0};
 static POCSAG_Callback_t g_callback = 0;
+
+/* 调试计数器 */
+static volatile uint32_t g_sync_hits;
+static volatile uint32_t g_bch_pass;
+static volatile uint32_t g_bch_fail;
 
 /* ================================================================
  *  工具函数：偶校验
@@ -193,11 +200,13 @@ static void process_codeword(uint32_t cw, uint8_t slot)
     }
 #endif
 
-    /* IDLE 码字 -> 结束当前消息 */
+        /* IDLE 码字 -> 结束当前消息 */
     if (fixed == POCSAG_IDLE_CODEWORD) {
         msg_submit();
         return;
     }
+
+    if (ok) g_bch_pass++; else g_bch_fail++;
 
     /* bit31 = 0 -> 地址码字 */
     if ((fixed & 0x80000000UL) == 0) {
@@ -255,17 +264,21 @@ static void process_codeword(uint32_t cw, uint8_t slot)
 static void search_and_process(void)
 {
     while (raw_available() >= 4) {
-        /* 读取前 4 字节看是否匹配同步字 */
+        /* 读取前 4 字节看是否匹配同步字, 支持 ByteIvrt (端序反转) */
         uint32_t word = ((uint32_t)raw_peek(0) << 24) |
                         ((uint32_t)raw_peek(1) << 16) |
                         ((uint32_t)raw_peek(2) << 8)  |
                         raw_peek(3);
+        if (g_cfg_byte_ivrt)
+            word = (word<<24) | ((word&0xFF00)<<8) | ((word>>8)&0xFF00) | (word>>24);
 
         if (word == POCSAG_SYNC_WORD) {
             /* 找到同步字, 需要后面至少 64 字节数据 */
             if (raw_available() < (4 + POCSAG_BATCH_DATA_BYTES)) {
                 return;  /* 数据不足, 等待更多数据 */
             }
+
+            g_sync_hits++;
 
             /* 消费同步字 */
             raw_consume(4);
@@ -276,6 +289,8 @@ static void search_and_process(void)
                               ((uint32_t)raw_peek(1) << 16) |
                               ((uint32_t)raw_peek(2) << 8)  |
                               raw_peek(3);
+                if (g_cfg_byte_ivrt)
+                    cw = (cw<<24) | ((cw&0xFF00)<<8) | ((cw>>8)&0xFF00) | (cw>>24);
                 raw_consume(4);
                 process_codeword(cw, (uint8_t)i);
             }
@@ -295,21 +310,35 @@ void POCSAG_Init(POCSAG_Callback_t callback)
     g_callback = callback;
     raw_write = 0;
     raw_read  = 0;
+    raw_overflow = 0;
     g_msg.active = false;
     g_msg.text_len = 0;
+    g_sync_hits = 0;
+    g_bch_pass = 0;
+    g_bch_fail = 0;
+}
+
+uint32_t POCSAG_GetSyncHits(void)  { return g_sync_hits; }
+uint32_t POCSAG_GetBchPass(void)   { return g_bch_pass; }
+uint32_t POCSAG_GetBchFail(void)   { return g_bch_fail; }
+
+/* 调试: 从原始缓冲区读取待处理的最旧 len 字节 (最多 8) */
+void POCSAG_GetRawSample(uint8_t *buf, uint8_t len)
+{
+    if (len > 8) len = 8;
+    for (uint8_t i = 0; i < len; i++) {
+        buf[i] = raw_buf[(raw_read + i) & (POCSAG_RAW_BUF_SIZE - 1)];
+    }
 }
 
 void POCSAG_FeedByte(uint8_t byte)
 {
+    if ((uint16_t)(raw_write - raw_read) >= POCSAG_RAW_BUF_SIZE) {
+        raw_read++;
+        raw_overflow++;
+    }
     raw_buf[raw_write & (POCSAG_RAW_BUF_SIZE - 1)] = byte;
     raw_write++;
-}
-
-void POCSAG_FeedBytes(const uint8_t *data, uint8_t len)
-{
-    for (uint8_t i = 0; i < len; i++) {
-        POCSAG_FeedByte(data[i]);
-    }
 }
 
 void POCSAG_Process(void)
@@ -330,5 +359,6 @@ void POCSAG_Reset(void)
 {
     raw_write = 0;
     raw_read  = 0;
+    raw_overflow = 0;
     msg_submit();
 }

@@ -1,27 +1,13 @@
 ENTRY( _start )
 
-__stack_size = 1024;
+__stack_size = 900;
 
 PROVIDE( _stack_size = __stack_size );
 
 MEMORY
 {
-/* CH32V002 */
-/*
-	FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 16K
-	RAM (xrw)  : ORIGIN = 0x20000000, LENGTH = 4K
-*/
-
-/* CH32V004_CH32V005 */
 	FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 32K
 	RAM (xrw)  : ORIGIN = 0x20000000, LENGTH = 6K
-
-/* CH32V006_CH32V007_CH32M007 */
-/*
-	FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 62K
-	RAM (xrw)  : ORIGIN = 0x20000000, LENGTH = 8K
-*/
-
 }
 
 SECTIONS
@@ -80,21 +66,8 @@ SECTIONS
   
     .ctors :
     {
-      /* gcc uses crtbegin.o to find the start of
-         the constructors, so we make sure it is
-         first.  Because this is a wildcard, it
-         doesn't matter if the user does not
-         actually link against crtbegin.o; the
-         linker won't look for a file to match a
-         wildcard.  The wildcard also means that it
-         doesn't matter which directory crtbegin.o
-         is in.  */
       KEEP (*crtbegin.o(.ctors))
       KEEP (*crtbegin?.o(.ctors))
-      /* We don't want to include the .ctor section from
-         the crtend.o file until after the sorted ctors.
-         The .ctor section from the crtend file contains the
-         end of ctors marker and it must be last */
       KEEP (*(EXCLUDE_FILE (*crtend.o *crtend?.o ) .ctors))
       KEEP (*(SORT(.ctors.*)))
       KEEP (*(.ctors))
@@ -168,6 +141,3 @@ SECTIONS
 	} >RAM 
 	
 }
-
-
-

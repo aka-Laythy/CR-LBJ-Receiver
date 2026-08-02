@@ -1,21 +1,12 @@
 #include "flash_burn.h"
 #include "SPI_Flash/spi_flash.h"
+#include "LBJ_Log/lbj_log.h"
 #include "BLE.h"
 #include "OLED/OLED.h"
 #include "Tick.h"
 #include <string.h>
 #include "str_util.h"
 #include <stdint.h>
-
-/* 烧录完成后死循环等待看门狗或手动复位 */
-/* CH32V005 RISC-V 无统一软复位寄存器，暂时用 WFI 等待复位 */
-static void wait_reset(void)
-{
-    __disable_irq();
-    while (1) {
-        __asm__ volatile("wfi");
-    }
-}
 
 #define BURN_PAGE_SIZE  256
 #define LINE_BUF_LEN    64
@@ -38,9 +29,39 @@ static uint8_t      page_buf[BURN_PAGE_SIZE];
 static uint16_t     page_filled = 0;
 static char         resp_buf[80];
 
+/* LBJ 上传: hex 行缓冲区 (228 hex + 12 prefix = 240 字节) */
+static char         hex_buf[LBJ_LOG_RECORD_SIZE * 2 + 12];
+
 static void send_resp(const char *s)
 {
     BLE_SendData((const uint8_t *)s, (uint16_t)strlen(s));
+}
+
+/* 将 114 字节原始记录编码为 hex 行写入 hex_buf, 返回长度 */
+static uint16_t hex_encode_record(uint32_t idx, const uint8_t *rec)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint16_t p = 0;
+    memcpy(hex_buf + p, "REC:", 4); p += 4;
+    p += utoa16(hex_buf + p, (uint16_t)idx);
+    hex_buf[p++] = ':';
+    for (uint16_t i = 0; i < LBJ_LOG_RECORD_SIZE; i++) {
+        hex_buf[p++] = hex[rec[i] >> 4];
+        hex_buf[p++] = hex[rec[i] & 0xF];
+    }
+    hex_buf[p++] = '\n';
+    return p;
+}
+
+/* 发送一条 hex 记录, 等待 TX 排空 */
+static void send_hex_record(uint32_t idx, const uint8_t *rec)
+{
+    uint16_t len = hex_encode_record(idx, rec);
+    while (!BLE_SendData((const uint8_t *)hex_buf, len))
+        Tick_DelayMs(1);
+    while (BLE_IsTxBusy())
+        Tick_DelayMs(1);
+    Tick_DelayMs(100);  /* 等 BLE 模块完成空中发送, 防内部缓冲区溢出 */
 }
 
 static void process_line(void)
@@ -87,8 +108,6 @@ static void process_line(void)
         OLED_Update();
         Tick_DelayMs(300);
         send_resp("[BURN] DONE\n");
-        Tick_DelayMs(100);
-        wait_reset();
         return;
     }
 
@@ -119,6 +138,41 @@ static void process_line(void)
             /* 等 TX 缓冲排空 */
             Tick_DelayMs(3);
         }
+        return;
+    }
+
+    /* --- LBJ 日志上传 --- */
+    if (strcmp(line, "LBJ_LIST") == 0) {
+        uint32_t cnt = LBJ_Log_GetCount();
+        mini_sprintf(resp_buf, "[LBJ] CNT=%lu\n", (unsigned long)cnt);
+        send_resp(resp_buf);
+        return;
+    }
+
+    if (memcmp(line, "LBJ_READ ", 9) == 0) {
+        uint32_t idx = 0;
+        char *p = line + 9;
+        while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); p++; }
+        uint8_t rec[LBJ_LOG_RECORD_SIZE];
+        if (!LBJ_Log_Read(idx, rec)) {
+            send_resp("[LBJ] ERR\n");
+            return;
+        }
+        send_hex_record(idx, rec);
+        send_resp("[LBJ] OK\n");
+        return;
+    }
+
+    if (strcmp(line, "LBJ_READALL") == 0) {
+        uint32_t cnt = LBJ_Log_GetCount();
+        mini_sprintf(resp_buf, "[LBJ] CNT=%lu\n", (unsigned long)cnt);
+        send_resp(resp_buf);
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint8_t rec[LBJ_LOG_RECORD_SIZE];
+            LBJ_Log_Read(i, rec);
+            send_hex_record(i, rec);
+        }
+        send_resp("[LBJ] DONE\n");
         return;
     }
 }

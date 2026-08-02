@@ -11,7 +11,7 @@ extern "C" {
 /* ================================================================
  *  POCSAG 解码器配置
  * ================================================================ */
-#define POCSAG_RAW_BUF_SIZE     256     /* 原始数据环形缓冲区大小 */
+#define POCSAG_RAW_BUF_SIZE     128
 #define POCSAG_MAX_MSG_LEN      256     /* 单条消息最大 numeric 字符数 */
 #define POCSAG_MSG_TIMEOUT_MS   3000    /* 消息结束超时 (ms) */
 
@@ -35,9 +35,14 @@ typedef void (*POCSAG_Callback_t)(uint32_t ric, uint8_t function,
  * ================================================================ */
 void POCSAG_Init(POCSAG_Callback_t callback);
 void POCSAG_FeedByte(uint8_t byte);
-void POCSAG_FeedBytes(const uint8_t *data, uint8_t len);
 void POCSAG_Process(void);
 void POCSAG_Reset(void);
+
+/* 调试统计 */
+uint32_t POCSAG_GetSyncHits(void);
+uint32_t POCSAG_GetBchPass(void);
+uint32_t POCSAG_GetBchFail(void);
+void     POCSAG_GetRawSample(uint8_t *buf, uint8_t len);
 
 #ifdef __cplusplus
 }
